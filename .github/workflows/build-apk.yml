@@ -24,21 +24,69 @@ jobs:
             echo "No .zip file found in repository root!"
             exit 1
           fi
-          echo "Extracting: $ZIP_FILE"
           unzip -o "$ZIP_FILE" -d build_src
           SETTINGS_FILE="$(find build_src -name 'settings.gradle.kts' | head -n 1)"
           if [ -z "$SETTINGS_FILE" ]; then
             echo "settings.gradle.kts not found inside zip!"
             exit 1
           fi
-          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Project located at: $PROJECT_DIR"
+          echo "project_dir=$(dirname "$SETTINGS_FILE")" >> "$GITHUB_OUTPUT"
 
-      - name: Auto-fix known Gradle typo
+      - name: Patch Gradle & KSP compatibility
+        env:
+          PROJECT_DIR: ${{ steps.locate.outputs.project_dir }}
         run: |
-          sed -i 's/libs\.androidx\.work\.runtime-ktx/libs.androidx.work.runtime.ktx/g' \
-            "${{ steps.locate.outputs.project_dir }}/app/build.gradle.kts"
+          python3 - <<'EOF'
+          import os
+
+          pdir = os.environ["PROJECT_DIR"]
+
+          def patch(rel, fn):
+              path = os.path.join(pdir, rel)
+              with open(path, "r", encoding="utf-8") as f:
+                  old = f.read()
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(fn(old))
+
+          def fix_props(t):
+              for prop in ["android.builtInKotlin=false", "android.newDsl=false"]:
+                  if prop not in t:
+                      t = t.rstrip("\n") + "\n" + prop + "\n"
+              return t
+
+          def fix_toml(t):
+              if "kotlin-android =" not in t:
+                  t = t.replace(
+                      'kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }',
+                      'kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }\nkotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }'
+                  )
+              return t
+
+          def fix_root(t):
+              if "libs.plugins.kotlin.android" not in t:
+                  t = t.replace(
+                      "alias(libs.plugins.android.application) apply false",
+                      "alias(libs.plugins.android.application) apply false\n    alias(libs.plugins.kotlin.android) apply false"
+                  )
+              return t
+
+          def fix_app(t):
+              t = t.replace("libs.androidx.work.runtime-ktx", "libs.androidx.work.runtime.ktx")
+              if "alias(libs.plugins.kotlin.android)" not in t:
+                  t = t.replace(
+                      "alias(libs.plugins.android.application)",
+                      "alias(libs.plugins.android.application)\n    alias(libs.plugins.kotlin.android)"
+                  )
+              if "compilerOptions" not in t:
+                  t = t.rstrip("\n") + "\n\nkotlin {\n    compilerOptions {\n        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)\n    }\n}\n"
+              return t
+
+          patch("gradle.properties", fix_props)
+          patch("gradle/libs.versions.toml", fix_toml)
+          patch("build.gradle.kts", fix_root)
+          patch("app/build.gradle.kts", fix_app)
+          print("All Gradle & KSP patches applied successfully.")
+          EOF
 
       - name: Set up JDK 21 (Temurin)
         uses: actions/setup-java@v6
