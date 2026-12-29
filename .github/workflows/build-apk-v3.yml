@@ -1,0 +1,130 @@
+name: Build Discipline RPG APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    name: Test & Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Unzip uploaded project
+        id: locate
+        run: |
+          rm -rf build_src
+          mkdir -p build_src
+          ZIP_FILE="$(find . -maxdepth 1 -name '*.zip' | head -n 1)"
+          if [ -z "$ZIP_FILE" ]; then
+            echo "No .zip file found in repository root!"
+            exit 1
+          fi
+          unzip -o "$ZIP_FILE" -d build_src
+          SETTINGS_FILE="$(find build_src -name 'settings.gradle.kts' | head -n 1)"
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "settings.gradle.kts not found inside zip!"
+            exit 1
+          fi
+          echo "project_dir=$(dirname "$SETTINGS_FILE")" >> "$GITHUB_OUTPUT"
+
+      - name: Patch Gradle, Kotlin 2.4.21, KSP & compileSdk 37.1
+        env:
+          PROJECT_DIR: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          python3 - <<'EOF'
+          import os
+
+          pdir = os.environ["PROJECT_DIR"]
+
+          def patch(rel, fn):
+              path = os.path.join(pdir, rel)
+              with open(path, "r", encoding="utf-8") as f:
+                  old = f.read()
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(fn(old))
+
+          def fix_props(t):
+              for prop in ["android.builtInKotlin=false", "android.newDsl=false"]:
+                  if prop not in t:
+                      t = t.rstrip("\n") + "\n" + prop + "\n"
+              return t
+
+          def fix_toml(t):
+              t = t.replace('kotlin = "2.2.21"', 'kotlin = "2.4.21"')
+              t = t.replace('ksp = "2.2.21-2.0.5"', 'ksp = "2.3.16"')
+              if "kotlin-android =" not in t:
+                  t = t.replace(
+                      'kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }',
+                      'kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }\nkotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }'
+                  )
+              return t
+
+          def fix_root(t):
+              if "libs.plugins.kotlin.android" not in t:
+                  t = t.replace(
+                      "alias(libs.plugins.android.application) apply false",
+                      "alias(libs.plugins.android.application) apply false\n    alias(libs.plugins.kotlin.android) apply false"
+                  )
+              return t
+
+          def fix_app(t):
+              t = t.replace("libs.androidx.work.runtime-ktx", "libs.androidx.work.runtime.ktx")
+              t = t.replace(
+                  "compileSdk = 37",
+                  "compileSdk {\n        version = release(37) {\n            minorApiLevel = 1\n        }\n    }"
+              )
+              if "alias(libs.plugins.kotlin.android)" not in t:
+                  t = t.replace(
+                      "alias(libs.plugins.android.application)",
+                      "alias(libs.plugins.android.application)\n    alias(libs.plugins.kotlin.android)"
+                  )
+              if "compilerOptions" not in t:
+                  t = t.rstrip("\n") + "\n\nkotlin {\n    compilerOptions {\n        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)\n    }\n}\n"
+              return t
+
+          patch("gradle.properties", fix_props)
+          patch("gradle/libs.versions.toml", fix_toml)
+          patch("build.gradle.kts", fix_root)
+          patch("app/build.gradle.kts", fix_app)
+          print("All Gradle, Kotlin 2.4.21, KSP 2.3.16 & compileSdk 37.1 patches applied.")
+          EOF
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Accept Android SDK licenses & install API 37.1
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;36.0.0"
+
+      - name: Set up Gradle 9.6.0
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.6.0'
+
+      - name: Run unit tests & build Debug APK
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          gradle testDebugUnitTest --stacktrace
+          gradle assembleDebug --stacktrace
+
+      - name: Copy APK to dist folder
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "${{ steps.locate.outputs.project_dir }}/app/build/outputs/apk/debug/app-debug.apk" \
+             "$GITHUB_WORKSPACE/dist/DisciplineRPG-debug-r${{ github.run_number }}.apk"
+
+      - name: Upload direct Debug APK (no zip wrapper)
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/DisciplineRPG-debug-r${{ github.run_number }}.apk
+          archive: false
+          retention-days: 30
